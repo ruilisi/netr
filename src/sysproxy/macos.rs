@@ -202,19 +202,20 @@ fn networksetup() -> Command {
 }
 
 fn set_proxy(proxy: &Sysproxy, proxy_type: ProxyType, service: &str) -> Result<()> {
-    let target = format!("-set{}", proxy_type.to_target());
-    let target = target.as_str();
-
-    let host = proxy.host.as_str();
-    let port = format!("{}", proxy.port);
-    let port = port.as_str();
-
-    networksetup()
-        .args([target, service, host, port])
-        .status()?;
-
     let target_state = format!("-set{}state", proxy_type.to_target());
     let enable = if proxy.enable { "on" } else { "off" };
+
+    // Only write host/port when enabling; skipping it on disable avoids
+    // macOS implicitly re-enabling the proxy when host/port are empty.
+    if proxy.enable {
+        let target = format!("-set{}", proxy_type.to_target());
+        let host = proxy.host.as_str();
+        let port = format!("{}", proxy.port);
+
+        networksetup()
+            .args([target.as_str(), service, host, port.as_str()])
+            .status()?;
+    }
 
     networksetup()
         .args([target_state.as_str(), service, enable])
@@ -279,13 +280,32 @@ fn default_network_service() -> Result<String> {
         .find(|i| i.addresses.iter().find(|a| a.addr == Some(addr)).is_some())
         .map(|i| i.name.to_owned());
 
-    match interface {
-        Some(interface) => {
-            let service = get_server_by_order(interface)?;
-            Ok(service)
+    // The outbound interface may be a VPN/tunnel (e.g. utun*) that has no
+    // corresponding network service. In that case, fall through to picking
+    // the first physical interface that does appear in the service order.
+    if let Some(iface) = interface {
+        if let Ok(service) = get_server_by_order(iface) {
+            return Ok(service);
         }
-        None => Err(Error::NetworkInterface),
     }
+
+    // Outbound interface is not a configurable network service (VPN/tunnel).
+    // Walk the service order and return the first service whose device
+    // has an active IP address (i.e. is actually connected).
+    let services = listnetworkserviceorder()?;
+    let active_iface_names: Vec<String> = interfaces::Interface::get_all()
+        .or(Err(Error::NetworkInterface))?
+        .into_iter()
+        .filter(|i| i.addresses.iter().any(|a| a.addr.is_some()))
+        .map(|i| i.name.clone())
+        .collect();
+
+    let service = services
+        .into_iter()
+        .find(|(_, _, device)| active_iface_names.iter().any(|n| n == device))
+        .map(|(s, _, _)| s);
+
+    service.ok_or(Error::NetworkInterface)
 }
 
 fn default_network_service_by_ns() -> Result<String> {
